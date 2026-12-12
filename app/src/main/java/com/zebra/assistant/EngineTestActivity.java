@@ -1,30 +1,50 @@
 package com.zebra.assistant;
 
+import android.Manifest;
 import android.app.Activity;
+import android.content.pm.PackageManager;
 import android.graphics.Color;
+import android.media.AudioFormat;
+import android.media.AudioRecord;
+import android.media.MediaRecorder;
 import android.os.Build;
 import android.os.Bundle;
+import android.security.keystore.KeyGenParameterSpec;
+import android.security.keystore.KeyProperties;
 import android.util.TypedValue;
+import android.view.View;
 import android.view.ViewGroup;
 import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
+import org.json.JSONArray;
+import org.json.JSONObject;
 import org.vosk.Model;
 import org.vosk.Recognizer;
 import org.vosk.SpeakerModel;
 
 import java.io.BufferedInputStream;
+import java.io.DataInputStream;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.nio.ByteBuffer;
+import java.security.KeyStore;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
+
+import javax.crypto.Cipher;
+import javax.crypto.KeyGenerator;
+import javax.crypto.SecretKey;
+import javax.crypto.spec.GCMParameterSpec;
 
 public class EngineTestActivity extends Activity {
 
@@ -35,10 +55,25 @@ public class EngineTestActivity extends Activity {
             "https://alphacephei.com/vosk/models/vosk-model-spk-0.4.zip";
     private static final String SPK_DIR = "vosk-model-spk-0.4";
 
+    private static final String KEY_ALIAS = "zebra_voice_key";
+    private static final float THRESHOLD = 0.40f;
+
+    private static final String[] PROMPTS = {
+            "Hey ZEBRA, what time is it?",
+            "Hey ZEBRA, open YouTube.",
+            "Hey ZEBRA, what happened today?",
+            "Hey ZEBRA, remind me to call my friend tomorrow.",
+            "Hey ZEBRA, I am your Boss and this is my voice."
+    };
+
+    interface Job { void run() throws Exception; }
+
     private TextView log;
     private ScrollView scroll;
-    private Button btn;
+    private Button btnCheck, btnEnroll, btnTest, btnDelete;
     private boolean running = false;
+    private Model speech;
+    private SpeakerModel spk;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -50,7 +85,7 @@ public class EngineTestActivity extends Activity {
         root.setPadding(32, 48, 32, 32);
 
         TextView title = new TextView(this);
-        title.setText("ZEBRA Setup - Voice Engine Test");
+        title.setText("ZEBRA Setup - Owner Voice");
         title.setTextColor(Color.parseColor("#00E5FF"));
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
         root.addView(title);
@@ -60,140 +95,246 @@ public class EngineTestActivity extends Activity {
         log.setTextColor(Color.parseColor("#BFEFFF"));
         log.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
         log.setPadding(0, 24, 0, 24);
-        log.setText("Use Wi-Fi. This downloads about 54 MB of voice models from "
-                + "alphacephei.com (the official Vosk site). No personal data is sent.\n");
         scroll.addView(log);
         root.addView(scroll, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
-        btn = new Button(this);
-        btn.setText("DOWNLOAD AND TEST");
-        btn.setTextColor(Color.parseColor("#050B1A"));
-        btn.setBackgroundColor(Color.parseColor("#00E5FF"));
-        root.addView(btn, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 150));
-
+        btnCheck = makeButton("CHECK VOICE ENGINE", "#0D2B4D", "#7FD8FF");
+        btnEnroll = makeButton("ENROLL MY VOICE", "#00E5FF", "#050B1A");
+        btnTest = makeButton("TEST MY VOICE", "#0D2B4D", "#7FD8FF");
+        btnDelete = makeButton("DELETE VOICEPRINT", "#0D2B4D", "#FF8A80");
+        root.addView(btnCheck, btnParams());
+        root.addView(btnEnroll, btnParams());
+        root.addView(btnTest, btnParams());
+        root.addView(btnDelete, btnParams());
         setContentView(root);
-        btn.setOnClickListener(v -> start());
+
+        say("Voice profile: " + (profileFile().exists() ? "SAVED on this phone"
+                : "not saved yet"));
+        say("Use a quiet room. Hold the phone about 20 cm from your mouth.");
+
+        btnCheck.setOnClickListener(v -> runJob(() -> {
+            say("Phone CPU types: " + Arrays.toString(Build.SUPPORTED_ABIS));
+            loadModels();
+            say("SUCCESS. Voice engine is ready.");
+        }));
+        btnEnroll.setOnClickListener(v -> {
+            if (!hasMic()) return;
+            runJob(this::enroll);
+        });
+        btnTest.setOnClickListener(v -> {
+            if (!hasMic()) return;
+            runJob(this::testVoice);
+        });
+        btnDelete.setOnClickListener(v -> {
+            File f = profileFile();
+            if (f.exists() && f.delete()) say("Voiceprint deleted.");
+            else say("No voiceprint to delete.");
+        });
+    }
+
+    private Button makeButton(String text, String bg, String fg) {
+        Button b = new Button(this);
+        b.setText(text);
+        b.setTextColor(Color.parseColor(fg));
+        b.setBackgroundColor(Color.parseColor(bg));
+        return b;
+    }
+
+    private LinearLayout.LayoutParams btnParams() {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 130);
+        lp.setMargins(0, 10, 0, 0);
+        return lp;
     }
 
     private void say(String s) {
         runOnUiThread(() -> {
             log.append(s + "\n");
-            scroll.post(() -> scroll.fullScroll(View_FOCUS_DOWN));
+            scroll.post(() -> scroll.fullScroll(View.FOCUS_DOWN));
         });
     }
 
-    private static final int View_FOCUS_DOWN = 130;
+    private void setButtons(boolean on) {
+        btnCheck.setEnabled(on);
+        btnEnroll.setEnabled(on);
+        btnTest.setEnabled(on);
+        btnDelete.setEnabled(on);
+    }
 
-    private void start() {
+    private void runJob(Job job) {
         if (running) return;
         running = true;
-        btn.setEnabled(false);
+        setButtons(false);
         new Thread(() -> {
             try {
-                work();
+                job.run();
             } catch (Throwable t) {
                 say("FAILED: " + t.getClass().getSimpleName() + ": " + t.getMessage());
             }
             running = false;
-            runOnUiThread(() -> btn.setEnabled(true));
+            runOnUiThread(() -> setButtons(true));
         }).start();
     }
 
-    private void work() throws Exception {
-        say("Phone CPU types: " + Arrays.toString(Build.SUPPORTED_ABIS));
-        say("App memory limit: "
-                + (Runtime.getRuntime().maxMemory() / (1024 * 1024)) + " MB");
-
-        File models = new File(getFilesDir(), "models");
-        models.mkdirs();
-
-        ensure(SPEECH_URL, SPEECH_DIR, models);
-        ensure(SPK_URL, SPK_DIR, models);
-
-        say("Loading models...");
-        long t0 = System.currentTimeMillis();
-        Model speech = new Model(new File(models, SPEECH_DIR).getAbsolutePath());
-        say("Speech model loaded.");
-        SpeakerModel spk = new SpeakerModel(new File(models, SPK_DIR).getAbsolutePath());
-        say("Speaker model loaded.");
-        Recognizer rec = new Recognizer(speech, 16000.0f, spk);
-        say("Recognizer created with speaker identification.");
-        rec.close();
-        spk.close();
-        speech.close();
-        long ms = System.currentTimeMillis() - t0;
-        say("SUCCESS. Voice engine works on this phone. Load time: " + ms + " ms.");
+    private boolean hasMic() {
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO)
+                != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, 1);
+            say("ZEBRA needs the microphone only while you press a button here. "
+                    + "Tap Allow, then press the button again.");
+            return false;
+        }
+        return true;
     }
 
-    private void ensure(String url, String dirName, File models) throws Exception {
-        File dir = new File(models, dirName);
-        File done = new File(dir, ".done");
-        if (done.exists()) {
-            say(dirName + ": already downloaded.");
+    // ---------- Enrollment and testing ----------
+
+    private void enroll() throws Exception {
+        loadModels();
+        ArrayList<float[]> samples = new ArrayList<>();
+        for (int i = 0; i < PROMPTS.length; i++) {
+            int tries = 0;
+            while (true) {
+                say("");
+                say("Sentence " + (i + 1) + " of " + PROMPTS.length + ". Please say:");
+                say("   \"" + PROMPTS[i] + "\"");
+                Thread.sleep(3000);
+                say(">>> SPEAK NOW (5 seconds)");
+                float[] v = recordVector(5);
+                if (v != null) {
+                    samples.add(normalize(v));
+                    say("Sample " + (i + 1) + " saved.");
+                    break;
+                }
+                tries++;
+                say("Not enough speech heard. Please try again, a little louder.");
+                if (tries >= 3) throw new Exception("Could not capture your voice. "
+                        + "Try a quieter place.");
+            }
+        }
+        float[] avg = new float[samples.get(0).length];
+        for (float[] s : samples) {
+            for (int k = 0; k < avg.length; k++) avg[k] += s[k] / samples.size();
+        }
+        avg = normalize(avg);
+        say("");
+        say("Consistency check (smaller = more similar):");
+        for (int i = 0; i < samples.size(); i++) {
+            say("  sample " + (i + 1) + ": " + fmt(cosDist(samples.get(i), avg)));
+        }
+        saveProfile(avg);
+        say("DONE. Your encrypted voiceprint is saved on this phone.");
+    }
+
+    private void testVoice() throws Exception {
+        float[] stored = loadProfile();
+        if (stored == null) {
+            say("No voiceprint yet. Tap ENROLL MY VOICE first.");
             return;
         }
-        say(dirName + ": downloading...");
-        File zip = new File(getCacheDir(), dirName + ".zip");
-        download(url, zip);
-        say(dirName + ": unpacking...");
-        unzip(zip, models);
-        zip.delete();
-        if (!dir.exists()) throw new Exception("Folder " + dirName + " not found after unpacking");
-        done.createNewFile();
-        say(dirName + ": ready.");
+        loadModels();
+        say("");
+        say("Please say: \"Hey ZEBRA, what time is it?\"");
+        Thread.sleep(2500);
+        say(">>> SPEAK NOW (4 seconds)");
+        float[] v = recordVector(4);
+        if (v == null) {
+            say("Not enough speech heard. Try again.");
+            return;
+        }
+        float d = cosDist(normalize(v), stored);
+        say("Distance: " + fmt(d) + "   (limit " + fmt(THRESHOLD) + ")");
+        say(d < THRESHOLD ? "RESULT: MATCH - sounds like the owner."
+                : "RESULT: NO MATCH - does not sound like the owner.");
     }
 
-    private void download(String urlStr, File out) throws Exception {
-        HttpURLConnection c = (HttpURLConnection) new URL(urlStr).openConnection();
-        c.setConnectTimeout(20000);
-        c.setReadTimeout(30000);
-        c.setInstanceFollowRedirects(true);
-        int code = c.getResponseCode();
-        if (code != 200) throw new Exception("Download failed, server code " + code);
-        long total = c.getContentLengthLong();
-        long got = 0;
-        int lastPct = -10;
-        try (InputStream in = new BufferedInputStream(c.getInputStream());
-             OutputStream os = new FileOutputStream(out)) {
-            byte[] buf = new byte[32768];
-            int n;
-            while ((n = in.read(buf)) > 0) {
-                os.write(buf, 0, n);
-                got += n;
-                if (total > 0) {
-                    int pct = (int) (got * 100 / total);
-                    if (pct >= lastPct + 10) {
-                        lastPct = pct;
-                        say("  " + pct + "%");
-                    }
-                }
+    private float[] recordVector(int seconds) throws Exception {
+        int rate = 16000;
+        int minBuf = AudioRecord.getMinBufferSize(rate,
+                AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
+        int bufSize = Math.max(minBuf, rate);
+        AudioRecord ar = new AudioRecord(MediaRecorder.AudioSource.MIC, rate,
+                AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, bufSize);
+        if (ar.getState() != AudioRecord.STATE_INITIALIZED) {
+            ar.release();
+            throw new Exception("Microphone could not start. "
+                    + "Another app may be using it.");
+        }
+        Recognizer rec = new Recognizer(speech, 16000.0f, spk);
+        try {
+            short[] buf = new short[2000];
+            long end = System.currentTimeMillis() + seconds * 1000L;
+            ar.startRecording();
+            while (System.currentTimeMillis() < end) {
+                int n = ar.read(buf, 0, buf.length);
+                if (n > 0) rec.acceptWaveForm(buf, n);
             }
+            ar.stop();
+            JSONObject o = new JSONObject(rec.getFinalResult());
+            String heard = o.optString("text", "");
+            say("   (heard as: " + heard + ")");
+            JSONArray a = o.optJSONArray("spk");
+            if (a == null) return null;
+            say("   speech frames used: " + o.optInt("spk_frames", 0));
+            float[] v = new float[a.length()];
+            for (int i = 0; i < v.length; i++) v[i] = (float) a.getDouble(i);
+            return v;
+        } finally {
+            ar.release();
+            rec.close();
         }
     }
 
-    private void unzip(File zip, File destDir) throws Exception {
-        String destPath = destDir.getCanonicalPath() + File.separator;
-        try (ZipInputStream zis = new ZipInputStream(new BufferedInputStream(
-                new java.io.FileInputStream(zip)))) {
-            ZipEntry e;
-            byte[] buf = new byte[32768];
-            while ((e = zis.getNextEntry()) != null) {
-                File f = new File(destDir, e.getName());
-                if (!f.getCanonicalPath().startsWith(destPath)) {
-                    throw new Exception("Unsafe file path in zip");
-                }
-                if (e.isDirectory()) {
-                    f.mkdirs();
-                } else {
-                    f.getParentFile().mkdirs();
-                    try (OutputStream os = new FileOutputStream(f)) {
-                        int n;
-                        while ((n = zis.read(buf)) > 0) os.write(buf, 0, n);
-                    }
-                }
-            }
-        }
+    private static float[] normalize(float[] v) {
+        double s = 0;
+        for (float x : v) s += x * x;
+        double n = Math.sqrt(s);
+        float[] r = new float[v.length];
+        if (n == 0) return r;
+        for (int i = 0; i < v.length; i++) r[i] = (float) (v[i] / n);
+        return r;
     }
-                                               }
+
+    private static float cosDist(float[] a, float[] b) {
+        double dot = 0, na = 0, nb = 0;
+        for (int i = 0; i < a.length; i++) {
+            dot += a[i] * b[i];
+            na += a[i] * a[i];
+            nb += b[i] * b[i];
+        }
+        return (float) (1.0 - dot / (Math.sqrt(na) * Math.sqrt(nb)));
+    }
+
+    private static String fmt(float x) {
+        return String.format(java.util.Locale.US, "%.3f", x);
+    }
+
+    // ---------- Encrypted voiceprint storage ----------
+
+    private File profileFile() {
+        return new File(getFilesDir(), "voiceprint.bin");
+    }
+
+    private SecretKey getKey() throws Exception {
+        KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
+        ks.load(null);
+        if (!ks.containsAlias(KEY_ALIAS)) {
+            KeyGenerator kg = KeyGenerator.getInstance(
+                    KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
+            kg.init(new KeyGenParameterSpec.Builder(KEY_ALIAS,
+                    KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+                    .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                    .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                    .setKeySize(256)
+                    .build());
+            return kg.generateKey();
+        }
+        return (SecretKey) ks.getKey(KEY_ALIAS, null);
+    }
+
+    private void saveProfile(float[] v) throws Exception {
+        ByteBuffer bb = ByteBuffer.allocate(4 + 4 * v.length);
+        bb.putInt(v.length);
+        for (float x : v) bb.putFloat(x);
+        Cipher c =
