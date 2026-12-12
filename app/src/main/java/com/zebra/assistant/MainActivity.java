@@ -224,12 +224,19 @@ public class MainActivity extends Activity {
         }
     }
 
-    @Override
+        @Override
     protected void onStop() {
         super.onStop();
-        if (!authInProgress) lockNow();
+        if (tts != null) tts.stop();
+        if (recognizer != null) recognizer.cancel();
     }
 
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (!isSessionValid() && authenticated) lockNow();
+        else updateLockUi();
+    }
     private void greet() {
         int h = Calendar.getInstance().get(Calendar.HOUR_OF_DAY);
         int slot = h < 12 ? 0 : (h < 17 ? 1 : 2);
