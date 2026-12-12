@@ -2,6 +2,7 @@ package com.zebra.assistant;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.KeyguardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
@@ -12,6 +13,7 @@ import android.graphics.RadialGradient;
 import android.graphics.RectF;
 import android.graphics.Shader;
 import android.os.Bundle;
+import android.os.SystemClock;
 import android.speech.RecognitionListener;
 import android.speech.RecognizerIntent;
 import android.speech.SpeechRecognizer;
@@ -26,21 +28,52 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 
 import java.util.ArrayList;
+import java.util.Calendar;
 import java.util.Locale;
 
 public class MainActivity extends Activity {
 
+    private static final int REQ_AUTH = 2;
+    private static final long SESSION_MS = 10 * 60 * 1000L;
+
     private CoreView core;
     private TextView status, heard, reply;
-    private Button micBtn, langBtn;
+    private Button micBtn, langBtn, lockBtn;
     private SpeechRecognizer recognizer;
     private TextToSpeech tts;
     private boolean ttsReady = false;
     private int langIndex = 0;
 
+    private boolean authenticated = false;
+    private boolean authInProgress = false;
+    private long lastAuth = 0;
+    private int replyCount = 0;
+
     private final String[] tags = {"bn-BD", "en-US", "hi-IN", "ur-PK"};
     private final String[] names = {"Bangla", "English", "Hindi", "Urdu"};
-    private final String[] echo = {"আপনি বলেছেন: ", "You said: ", "आपने कहा: ", "آپ نے کہا: "};
+
+    private final String[] echo = {
+            "আপনি বলেছেন: ", "You said: ", "आपने कहा: ", "آپ نے کہا: "};
+    private final String[] echoBoss = {
+            "অবশ্যই, বস। আপনি বলেছেন: ",
+            "Certainly, Boss. You said: ",
+            "ज़रूर, बॉस। आपने कहा: ",
+            "جی بالکل، باس۔ آپ نے کہا: "};
+
+    private final String[][] greetings = {
+            {"শুভ সকাল, বস। ZEBRA অনলাইনে আছে এবং আপনাকে সাহায্য করতে প্রস্তুত।",
+             "শুভ অপরাহ্ন, বস। ZEBRA অনলাইনে আছে এবং আপনাকে সাহায্য করতে প্রস্তুত।",
+             "শুভ সন্ধ্যা, বস। ZEBRA অনলাইনে আছে এবং আপনাকে সাহায্য করতে প্রস্তুত।"},
+            {"Good morning, Boss. ZEBRA is online and ready to assist you.",
+             "Good afternoon, Boss. ZEBRA is online and ready to assist you.",
+             "Good evening, Boss. ZEBRA is online and ready to assist you."},
+            {"सुप्रभात, बॉस। ZEBRA ऑनलाइन है और आपकी मदद के लिए तैयार है।",
+             "शुभ दोपहर, बॉस। ZEBRA ऑनलाइन है और आपकी मदद के लिए तैयार है।",
+             "शुभ संध्या, बॉस। ZEBRA ऑनलाइन है और आपकी मदद के लिए तैयार है।"},
+            {"صبح بخیر، باس۔ ZEBRA آن لائن ہے اور آپ کی مدد کے لیے تیار ہے۔",
+             "دوپہر بخیر، باس۔ ZEBRA آن لائن ہے اور آپ کی مدد کے لیے تیار ہے۔",
+             "شام بخیر، باس۔ ZEBRA آن لائن ہے اور آپ کی مدد کے لیے تیار ہے۔"}
+    };
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -53,7 +86,7 @@ public class MainActivity extends Activity {
 
         TextView title = makeText("ZEBRA", 28, "#00E5FF");
         title.setLetterSpacing(0.3f);
-        status = makeText("Standby", 14, "#7FD8FF");
+        status = makeText("Locked", 14, "#7FD8FF");
 
         core = new CoreView(this);
 
@@ -66,20 +99,31 @@ public class MainActivity extends Activity {
 
         langBtn = new Button(this);
         langBtn.setText("Language: " + names[langIndex]);
+        langBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         langBtn.setTextColor(Color.parseColor("#7FD8FF"));
         langBtn.setBackgroundColor(Color.parseColor("#0D2B4D"));
 
+        lockBtn = new Button(this);
+        lockBtn.setText("LOCK");
+        lockBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        lockBtn.setTextColor(Color.parseColor("#FF8A80"));
+        lockBtn.setBackgroundColor(Color.parseColor("#0D2B4D"));
+
         micBtn = new Button(this);
-        micBtn.setText("TAP TO SPEAK");
+        micBtn.setText("UNLOCK ZEBRA");
+        micBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         micBtn.setTextColor(Color.parseColor("#050B1A"));
         micBtn.setBackgroundColor(Color.parseColor("#00E5FF"));
 
         LinearLayout.LayoutParams lp1 = new LinearLayout.LayoutParams(0, 150, 1f);
-        lp1.setMargins(0, 0, 12, 0);
-        LinearLayout.LayoutParams lp2 = new LinearLayout.LayoutParams(0, 150, 1f);
-        lp2.setMargins(12, 0, 0, 0);
+        lp1.setMargins(0, 0, 8, 0);
+        LinearLayout.LayoutParams lp2 = new LinearLayout.LayoutParams(0, 150, 0.7f);
+        lp2.setMargins(8, 0, 8, 0);
+        LinearLayout.LayoutParams lp3 = new LinearLayout.LayoutParams(0, 150, 1.2f);
+        lp3.setMargins(8, 0, 0, 0);
         row.addView(langBtn, lp1);
-        row.addView(micBtn, lp2);
+        row.addView(lockBtn, lp2);
+        row.addView(micBtn, lp3);
 
         root.addView(title);
         root.addView(status);
@@ -94,6 +138,7 @@ public class MainActivity extends Activity {
             langIndex = (langIndex + 1) % tags.length;
             langBtn.setText("Language: " + names[langIndex]);
         });
+        lockBtn.setOnClickListener(v -> lockNow());
         micBtn.setOnClickListener(v -> onMicTapped());
 
         tts = new TextToSpeech(this, st -> {
@@ -112,7 +157,90 @@ public class MainActivity extends Activity {
                 });
             }
         });
+
+        updateLockUi();
     }
+
+    // ---------- Security: lock and unlock ----------
+
+    private boolean isSessionValid() {
+        return authenticated
+                && (SystemClock.elapsedRealtime() - lastAuth) < SESSION_MS;
+    }
+
+    private void authenticate() {
+        KeyguardManager km = (KeyguardManager) getSystemService(Context.KEYGUARD_SERVICE);
+        if (km == null || !km.isDeviceSecure()) {
+            status.setText("Set a screen lock (PIN, pattern, password or fingerprint) "
+                    + "in your phone Settings first. Without it ZEBRA cannot verify you.");
+            return;
+        }
+        Intent i = km.createConfirmDeviceCredentialIntent(
+                "ZEBRA", "Confirm it is you to unlock ZEBRA");
+        if (i == null) {
+            status.setText("Screen lock check is not available on this phone.");
+            return;
+        }
+        authInProgress = true;
+        startActivityForResult(i, REQ_AUTH);
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_AUTH) {
+            authInProgress = false;
+            if (resultCode == RESULT_OK) {
+                authenticated = true;
+                lastAuth = SystemClock.elapsedRealtime();
+                updateLockUi();
+                greet();
+            } else {
+                authenticated = false;
+                updateLockUi();
+                status.setText("Authentication cancelled. ZEBRA stays locked.");
+            }
+        }
+    }
+
+    private void lockNow() {
+        authenticated = false;
+        if (tts != null) tts.stop();
+        if (recognizer != null) recognizer.cancel();
+        heard.setText("");
+        reply.setText("");
+        core.setState(CoreView.STANDBY);
+        updateLockUi();
+    }
+
+    private void updateLockUi() {
+        if (isSessionValid()) {
+            micBtn.setText("TAP TO SPEAK");
+            setUi(CoreView.STANDBY);
+        } else {
+            micBtn.setText("UNLOCK ZEBRA");
+            core.setState(CoreView.STANDBY);
+            status.setText("Locked");
+        }
+    }
+
+    @Override
+    protected void onStop() {
+        super.onStop();
+        if (!authInProgress) lockNow();
+    }
+
+    private void greet() {
+        int h = Calendar.getInstance().get(Calendar.HOUR_OF_DAY);
+        int slot = h < 12 ? 0 : (h < 17 ? 1 : 2);
+        String g = greetings[langIndex][slot];
+        heard.setText("");
+        reply.setText("ZEBRA: " + g);
+        setUi(CoreView.THINKING);
+        speak(g);
+    }
+
+    // ---------- UI helpers ----------
 
     private TextView makeText(String text, int sp, String color) {
         TextView t = new TextView(this);
@@ -126,11 +254,13 @@ public class MainActivity extends Activity {
 
     private void setUi(int state) {
         core.setState(state);
-        if (state == CoreView.LISTENING) status.setText("Listening...");
+        if (state == CoreView.LISTENING) status.setText("I'm listening, Boss.");
         else if (state == CoreView.THINKING) status.setText("Thinking...");
         else if (state == CoreView.SPEAKING) status.setText("Speaking...");
-        else status.setText("Standby");
+        else status.setText(isSessionValid() ? "Standby" : "Locked");
     }
+
+    // ---------- Voice ----------
 
     private void onMicTapped() {
         int s = core.getState();
@@ -142,6 +272,10 @@ public class MainActivity extends Activity {
         if (s == CoreView.LISTENING) {
             if (recognizer != null) recognizer.cancel();
             setUi(CoreView.STANDBY);
+            return;
+        }
+        if (!isSessionValid()) {
+            authenticate();
             return;
         }
         startListening();
@@ -177,7 +311,7 @@ public class MainActivity extends Activity {
     public void onRequestPermissionsResult(int code, String[] perms, int[] res) {
         super.onRequestPermissionsResult(code, perms, res);
         if (code == 1 && res.length > 0 && res[0] == PackageManager.PERMISSION_GRANTED) {
-            startListening();
+            if (isSessionValid()) startListening();
         } else {
             status.setText("Microphone permission denied. ZEBRA cannot hear you.");
         }
@@ -185,7 +319,9 @@ public class MainActivity extends Activity {
 
     private void handleText(String text) {
         heard.setText("You: " + text);
-        String answer = echo[langIndex] + text;
+        replyCount++;
+        String prefix = (replyCount % 2 == 1) ? echoBoss[langIndex] : echo[langIndex];
+        String answer = prefix + text;
         reply.setText("ZEBRA: " + answer);
         setUi(CoreView.THINKING);
         speak(answer);
@@ -354,4 +490,4 @@ public class MainActivity extends Activity {
             postInvalidateOnAnimation();
         }
     }
-                }
+}
