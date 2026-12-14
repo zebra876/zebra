@@ -435,10 +435,14 @@ public class EngineTestActivity extends Activity {
         }
     }
 
-    @Override
+        @Override
     protected void onDestroy() {
         super.onDestroy();
-        if (spk != null) spk.close();
-        if (speech != null) speech.close();
+        try {
+            if (spk != null) spk.close();
+            if (speech != null) speech.close();
+        } catch (Exception e) {
+            // ignore
+        }
     }
 }
