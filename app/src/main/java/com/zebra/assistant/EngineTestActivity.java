@@ -337,4 +337,108 @@ public class EngineTestActivity extends Activity {
         ByteBuffer bb = ByteBuffer.allocate(4 + 4 * v.length);
         bb.putInt(v.length);
         for (float x : v) bb.putFloat(x);
-        Cipher c =
+        Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
+        c.init(Cipher.ENCRYPT_MODE, getKey());
+        byte[] iv = c.getIV();
+        byte[] ct = c.doFinal(bb.array());
+        try (FileOutputStream os = new FileOutputStream(profileFile())) {
+            os.write(iv.length);
+            os.write(iv);
+            os.write(ct);
+        }
+    }
+
+    private float[] loadProfile() throws Exception {
+        File f = profileFile();
+        if (!f.exists()) return null;
+        byte[] all = new byte[(int) f.length()];
+        try (DataInputStream in = new DataInputStream(new FileInputStream(f))) {
+            in.readFully(all);
+        }
+        int ivLen = all[0] & 0xFF;
+        byte[] iv = Arrays.copyOfRange(all, 1, 1 + ivLen);
+        byte[] ct = Arrays.copyOfRange(all, 1 + ivLen, all.length);
+        Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
+        c.init(Cipher.DECRYPT_MODE, getKey(), new GCMParameterSpec(128, iv));
+        ByteBuffer bb = ByteBuffer.wrap(c.doFinal(ct));
+        int n = bb.getInt();
+        float[] v = new float[n];
+        for (int i = 0; i < n; i++) v[i] = bb.getFloat();
+        return v;
+    }
+
+    // ---------- Models: download and load ----------
+
+    private void loadModels() throws Exception {
+        if (speech != null && spk != null) return;
+        File models = new File(getFilesDir(), "models");
+        models.mkdirs();
+        ensure(SPEECH_URL, SPEECH_DIR, models);
+        ensure(SPK_URL, SPK_DIR, models);
+        say("Loading voice engine (about 5 seconds)...");
+        speech = new Model(new File(models, SPEECH_DIR).getAbsolutePath());
+        spk = new SpeakerModel(new File(models, SPK_DIR).getAbsolutePath());
+        say("Voice engine loaded.");
+    }
+
+    private void ensure(String url, String dirName, File models) throws Exception {
+        File dir = new File(models, dirName);
+        File done = new File(dir, ".done");
+        if (done.exists()) return;
+        say(dirName + ": downloading (use Wi-Fi)...");
+        File zip = new File(getCacheDir(), dirName + ".zip");
+        download(url, zip);
+        say(dirName + ": unpacking...");
+        unzip(zip, models);
+        zip.delete();
+        if (!dir.exists()) throw new Exception("Folder " + dirName + " not found");
+        done.createNewFile();
+        say(dirName + ": ready.");
+    }
+
+    private void download(String urlStr, File out) throws Exception {
+        HttpURLConnection c = (HttpURLConnection) new URL(urlStr).openConnection();
+        c.setConnectTimeout(20000);
+        c.setReadTimeout(30000);
+        c.setInstanceFollowRedirects(true);
+        int code = c.getResponseCode();
+        if (code != 200) throw new Exception("Download failed, server code " + code);
+        try (InputStream in = new BufferedInputStream(c.getInputStream());
+             OutputStream os = new FileOutputStream(out)) {
+            byte[] buf = new byte[32768];
+            int n;
+            while ((n = in.read(buf)) > 0) os.write(buf, 0, n);
+        }
+    }
+
+    private void unzip(File zip, File destDir) throws Exception {
+        String destPath = destDir.getCanonicalPath() + File.separator;
+        try (ZipInputStream zis = new ZipInputStream(new BufferedInputStream(
+                new FileInputStream(zip)))) {
+            ZipEntry e;
+            byte[] buf = new byte[32768];
+            while ((e = zis.getNextEntry()) != null) {
+                File f = new File(destDir, e.getName());
+                if (!f.getCanonicalPath().startsWith(destPath)) {
+                    throw new Exception("Unsafe file path in zip");
+                }
+                if (e.isDirectory()) {
+                    f.mkdirs();
+                } else {
+                    f.getParentFile().mkdirs();
+                    try (OutputStream os = new FileOutputStream(f)) {
+                        int n;
+                        while ((n = zis.read(buf)) > 0) os.write(buf, 0, n);
+                    }
+                }
+            }
+        }
+    }
+
+    @Override
+    protected void onDestroy() {
+        super.onDestroy();
+        if (spk != null) spk.close();
+        if (speech != null) speech.close();
+    }
+}
